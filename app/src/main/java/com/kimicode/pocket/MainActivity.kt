@@ -1,15 +1,19 @@
 package com.kimicode.pocket
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Dialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -28,6 +32,7 @@ import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -35,16 +40,21 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.kimicode.pocket.databinding.ActivityPairingBinding
 import com.kimicode.pocket.databinding.ActivityRemoteBinding
+import java.io.File
+import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
     private lateinit var pairingStore: PairingStore
+    private lateinit var taskNotifier: TaskNotifier
     private var pairingBinding: ActivityPairingBinding? = null
     private var remoteBinding: ActivityRemoteBinding? = null
     private var activeRemoteUrl: String? = null
@@ -53,8 +63,14 @@ class MainActivity : AppCompatActivity() {
     private var loginWebView: WebView? = null
     private var isClosingLogin = false
     private var connectionFailed = false
+    private var documentStartScripts = false
     private var qrDecodeDialog: AlertDialog? = null
+    private var updateDialog: AlertDialog? = null
+    private var pendingInstallFile: File? = null
+    @Volatile private var downloadCancelled = false
+    @Volatile private var updateCheckInFlight = false
     private val qrDecodeExecutor = Executors.newSingleThreadExecutor()
+    private val updateExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val barcodeLauncher = registerForActivityResult(ScanContract()) { result ->
@@ -75,9 +91,23 @@ class MainActivity : AppCompatActivity() {
         filePathCallback = null
     }
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            Toast.makeText(
+                this,
+                "未开启通知权限，任务完成时不会弹出手机通知",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pairingStore = PairingStore(this)
+        taskNotifier = TaskNotifier(this)
+        taskNotifier.createChannel()
         WebView.setWebContentsDebuggingEnabled(false)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -101,12 +131,193 @@ class MainActivity : AppCompatActivity() {
         } else {
             showPairing()
         }
+        requestNotificationPermission()
+    }
+
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun checkForUpdates() {
+        if (updateCheckInFlight) {
+            Toast.makeText(this, "正在检查更新，请稍候", Toast.LENGTH_SHORT).show()
+            return
+        }
+        updateCheckInFlight = true
+        Toast.makeText(this, "正在检查 GitHub 最新版本…", Toast.LENGTH_SHORT).show()
+        updateExecutor.execute {
+            var failure: Exception? = null
+            val release = try {
+                ReleaseApi.fetchLatestRelease()
+            } catch (error: Exception) {
+                failure = error
+                null
+            }
+            mainHandler.post {
+                updateCheckInFlight = false
+                if (isFinishing || isDestroyed) return@post
+                if (release == null) {
+                    showUpdateCheckError(failure)
+                    return@post
+                }
+                val currentVersion = BuildConfig.VERSION_NAME.removeSuffix("-debug")
+                if (ReleaseChecker.isNewer(currentVersion, release.version)) {
+                    showUpdateDialog(release)
+                } else {
+                    updateDialog = AlertDialog.Builder(this)
+                        .setTitle("当前已是最新版本")
+                        .setMessage("当前版本 $currentVersion\nGitHub 最新版本 ${release.version}")
+                        .setPositiveButton("知道了", null)
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun showUpdateCheckError(error: Exception?) {
+        val reason = error?.message?.take(200).orEmpty().ifBlank {
+            "没有找到可用的 Release 或 app-release.apk 附件"
+        }
+        updateDialog = AlertDialog.Builder(this)
+            .setTitle("检查更新失败")
+            .setMessage("请检查网络后重试。\n\n$reason")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("重试") { _, _ -> checkForUpdates() }
+            .show()
+    }
+
+    private fun showUpdateDialog(release: AppRelease) {
+        if (updateDialog?.isShowing == true) return
+        val notes = release.notes.trim().take(4000).ifBlank { "修复问题并改进使用体验。" }
+        updateDialog = AlertDialog.Builder(this)
+            .setTitle("发现新版本 ${release.version}")
+            .setMessage("当前版本 ${BuildConfig.VERSION_NAME}\n\n$notes")
+            .setNegativeButton("以后再说", null)
+            .setPositiveButton("下载更新") { _, _ -> startUpdateDownload(release) }
+            .show()
+    }
+
+    private fun startUpdateDownload(release: AppRelease) {
+        downloadCancelled = false
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+        }
+        val progressText = TextView(this).apply {
+            text = "正在连接 GitHub…"
+            textSize = 14f
+            setPadding(0, 24, 0, 0)
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val padding = (24 * resources.displayMetrics.density).toInt()
+            setPadding(padding, padding / 2, padding, 0)
+            addView(progress)
+            addView(progressText)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("正在下载 ${release.version}")
+            .setView(content)
+            .setCancelable(false)
+            .setNegativeButton("取消") { _, _ -> downloadCancelled = true }
+            .show()
+        updateDialog = dialog
+
+        updateExecutor.execute {
+            try {
+                val apk = ReleaseApi.downloadApk(
+                    release = release,
+                    directory = File(cacheDir, "updates"),
+                    isCancelled = { downloadCancelled },
+                    onProgress = { downloaded, total ->
+                        mainHandler.post {
+                            if (!dialog.isShowing) return@post
+                            if (total > 0) {
+                                val percent = (downloaded * 100 / total).toInt().coerceIn(0, 100)
+                                progress.isIndeterminate = false
+                                progress.progress = percent
+                                progressText.text = "$percent%  ·  ${formatBytes(downloaded)} / ${formatBytes(total)}"
+                            } else {
+                                progressText.text = "已下载 ${formatBytes(downloaded)}"
+                            }
+                        }
+                    }
+                )
+                mainHandler.post {
+                    dialog.dismiss()
+                    if (!downloadCancelled && !isFinishing && !isDestroyed) {
+                        installDownloadedApk(apk)
+                    }
+                }
+            } catch (error: Exception) {
+                mainHandler.post {
+                    dialog.dismiss()
+                    if (!downloadCancelled && !isFinishing && !isDestroyed) {
+                        showDownloadError(release, error)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showDownloadError(release: AppRelease, error: Exception) {
+        val reason = error.message?.take(200).orEmpty()
+        updateDialog = AlertDialog.Builder(this)
+            .setTitle("更新下载失败")
+            .setMessage("请检查网络后重试，也可以改用浏览器下载。\n\n$reason")
+            .setNegativeButton("取消", null)
+            .setNeutralButton("浏览器下载") { _, _ -> openExternal(Uri.parse(release.apkUrl)) }
+            .setPositiveButton("重试") { _, _ -> startUpdateDownload(release) }
+            .show()
+    }
+
+    private fun installDownloadedApk(apk: File) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstallFile = apk
+            Toast.makeText(this, "请允许 KimiCode 安装应用，返回后继续更新", Toast.LENGTH_LONG).show()
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(this, "请先在系统设置中允许安装未知应用", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        pendingInstallFile = null
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apk)
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "没有可用的安装器，请改用浏览器下载", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        return String.format(Locale.CHINA, "%.1f MB", bytes / 1024.0 / 1024.0)
     }
 
     override fun onResume() {
         super.onResume()
         remoteBinding?.remoteWebView?.onResume()
         loginWebView?.onResume()
+        pendingInstallFile?.takeIf { packageManager.canRequestPackageInstalls() }?.let {
+            installDownloadedApk(it)
+        }
     }
 
     override fun onPause() {
@@ -118,7 +329,10 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         qrDecodeDialog?.dismiss()
         qrDecodeDialog = null
+        updateDialog?.dismiss()
+        updateDialog = null
         qrDecodeExecutor.shutdownNow()
+        updateExecutor.shutdownNow()
         destroyRemoteView()
         super.onDestroy()
     }
@@ -261,6 +475,17 @@ class MainActivity : AppCompatActivity() {
         webView.overScrollMode = View.OVER_SCROLL_NEVER
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        val notificationScriptsInstalled = TaskNotificationBridge.install(
+            webView,
+            TaskNotificationBridge(taskNotifier)
+        )
+        val settingsScriptsInstalled = SettingsUpdateBridge.install(
+            webView,
+            SettingsUpdateBridge {
+                mainHandler.post { checkForUpdates() }
+            }
+        )
+        documentStartScripts = notificationScriptsInstalled && settingsScriptsInstalled
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -280,10 +505,16 @@ class MainActivity : AppCompatActivity() {
                 connectionFailed = false
                 binding.errorView.visibility = View.GONE
                 binding.loadingProgress.visibility = View.VISIBLE
+                if (!documentStartScripts) {
+                    TaskNotificationBridge.inject(view)
+                    SettingsUpdateBridge.inject(view)
+                }
             }
 
             override fun onPageFinished(view: WebView, url: String) {
                 binding.loadingProgress.visibility = View.GONE
+                TaskNotificationBridge.inject(view)
+                SettingsUpdateBridge.inject(view)
                 if (connectionFailed) return
             }
 
@@ -574,6 +805,8 @@ class MainActivity : AppCompatActivity() {
         filePathCallback = null
         remoteBinding?.remoteWebView?.apply {
             stopLoading()
+            removeJavascriptInterface("KimiNotifications")
+            removeJavascriptInterface("KimiAndroidUpdate")
             webChromeClient = null
             webViewClient = WebViewClient()
             loadUrl("about:blank")

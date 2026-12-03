@@ -8,6 +8,13 @@
 - Project: https://github.com/google/tink
 - License: https://www.apache.org/licenses/LICENSE-2.0
 
+## AndroidX WebKit 1.12.1
+
+远程网页的通知桥接使用 `androidx.webkit:webkit`，采用 Apache License 2.0。
+
+- Project: https://developer.android.com/jetpack/androidx/releases/webkit
+- License: https://www.apache.org/licenses/LICENSE-2.0
+
 ## ZXing Android Embedded 4.3.0
 
 JourneyApps ZXing Android Embedded is licensed under Apache License 2.0.
